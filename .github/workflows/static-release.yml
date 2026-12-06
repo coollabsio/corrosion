@@ -1,0 +1,70 @@
+name: Static release
+
+# Builds static musl binaries of the upstream release in static/version and publishes them as a
+# release with the same tag. Coolify Nodes download these binaries.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: docker run --rm -v "$PWD:/work" -w /work rust:1.89-alpine sh static/build.sh
+
+      # The binary must start on a glibc host and on a musl host.
+      - name: Start test
+        run: |
+          tar -xzf dist/corrosion-${{ matrix.arch }}-unknown-linux-musl.tar.gz -C /tmp
+          /tmp/corrosion --version
+          docker run --rm -v /tmp/corrosion:/corrosion:ro alpine:3 /corrosion --version
+          docker run --rm -v /tmp/corrosion:/corrosion:ro rockylinux:8 /corrosion --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: corrosion-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$(cat static/version)"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag exists. Delete it first to publish a rebuild of the same version."
+            exit 0
+          fi
+          cat dist/*.sha256 > dist/SHA256SUMS
+          cat dist/*.sha512 > dist/SHA512SUMS
+          gh release create "$tag" dist/*.tar.gz dist/SHA256SUMS dist/SHA512SUMS \
+            --target "$GITHUB_SHA" \
+            --title "Corrosion $tag (static)" \
+            --notes "Static musl builds of https://github.com/superfly/corrosion/releases/tag/$tag for Coolify Nodes. Built by static/build.sh."
